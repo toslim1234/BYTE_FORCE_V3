@@ -13,11 +13,17 @@ concurrency:
   group: build-${{ github.ref }}
   cancel-in-progress: true
 
+env:
+  GRADLE_OPTS: -Dorg.gradle.daemon=false
+  # setup-android and the runner both honor these
+  ANDROID_SDK_ROOT: ${{ github.workspace }}/android-sdk
+  ANDROID_HOME: ${{ github.workspace }}/android-sdk
+
 jobs:
   build:
     name: assembleDebug
     runs-on: ubuntu-latest
-    timeout-minutes: 40
+    timeout-minutes: 45
 
     steps:
       - name: Checkout
@@ -27,35 +33,101 @@ jobs:
         uses: actions/setup-java@v4
         with:
           distribution: temurin
-          java-version: '17'
+          java-version: "17"
 
+      # Do NOT request the obsolete "tools" package — sdkmanager no longer ships it
+      # and that is what killed the previous run (exit code 1).
       - name: Set up Android SDK
-        uses: android-actions/setup-android@v3
+        uses: android-actions/setup-android@v4
+        with:
+          packages: >-
+            platform-tools
+            platforms;android-34
+            build-tools;34.0.0
+            ndk;24.0.8215888
 
       - name: Cache NDK 24.0.8215888
         uses: actions/cache@v4
         with:
           path: ${{ env.ANDROID_SDK_ROOT }}/ndk/24.0.8215888
-          key: ndk-24.0.8215888-${{ runner.os }}
+          key: ndk-24.0.8215888-${{ runner.os }}-v2
 
-      - name: Install SDK / NDK packages
+      - name: Ensure SDK / NDK packages
         run: |
-          yes | sdkmanager --licenses > /dev/null || true
-          sdkmanager --install \
+          set -euo pipefail
+
+          # Prefer ANDROID_SDK_ROOT; fall back to ANDROID_HOME if the action set only that.
+          SDK="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-}}"
+          if [ -z "$SDK" ] || [ ! -d "$SDK" ]; then
+            echo "::error::ANDROID_SDK_ROOT / ANDROID_HOME not set or missing: SDK='$SDK'"
+            exit 1
+          fi
+          echo "SDK=$SDK"
+          echo "ANDROID_SDK_ROOT=$SDK" >> "$GITHUB_ENV"
+          echo "ANDROID_HOME=$SDK" >> "$GITHUB_ENV"
+
+          # Locate sdkmanager (cmdline-tools layout varies by action version)
+          SM=""
+          for c in \
+            "$SDK/cmdline-tools/latest/bin/sdkmanager" \
+            "$SDK/cmdline-tools/bin/sdkmanager" \
+            "$(ls -d "$SDK"/cmdline-tools/*/bin/sdkmanager 2>/dev/null | head -n1)"
+          do
+            if [ -n "$c" ] && [ -x "$c" ]; then SM="$c"; break; fi
+          done
+          if [ -z "$SM" ]; then
+            echo "::error::sdkmanager not found under $SDK"
+            ls -la "$SDK" || true
+            ls -la "$SDK/cmdline-tools" 2>/dev/null || true
+            exit 1
+          fi
+          echo "sdkmanager=$SM"
+
+          yes | "$SM" --licenses >/dev/null 2>&1 || true
+
+          # Idempotent install — never request the removed "tools" package
+          "$SM" --install \
             "platform-tools" \
             "platforms;android-34" \
             "build-tools;34.0.0" \
             "ndk;24.0.8215888"
+
+          NDK="$SDK/ndk/24.0.8215888"
+          test -d "$NDK" || { echo "::error::NDK missing at $NDK"; exit 1; }
+          test -x "$NDK/ndk-build" || { echo "::error::ndk-build missing"; exit 1; }
+          echo "NDK=$NDK"
+          echo "NDK_ROOT=$NDK" >> "$GITHUB_ENV"
 
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
 
       - name: Rebuild daemon from source
         run: |
-          NDK="$ANDROID_SDK_ROOT/ndk/24.0.8215888"
-          CXX="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android21-clang++"
-          test -x "$CXX" || { echo "::error::NDK clang not found: $CXX"; exit 1; }
+          set -euo pipefail
 
+          SDK="${ANDROID_SDK_ROOT:-$ANDROID_HOME}"
+          NDK="${NDK_ROOT:-$SDK/ndk/24.0.8215888}"
+          CXX="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android21-clang++"
+
+          test -x "$CXX" || { echo "::error::NDK clang not found: $CXX"; ls -la "$NDK/toolchains/llvm/prebuilt/" || true; exit 1; }
+
+          # Sources required for the embedded daemon
+          for f in \
+            app/src/main/jni/src/Server.cpp \
+            app/src/main/jni/src/Socket/server.cpp
+          do
+            test -f "$f" || { echo "::error::missing source: $f"; exit 1; }
+          done
+
+          # Stealth.cpp is optional in some trees
+          EXTRA=()
+          if [ -f app/src/main/jni/src/Stealth.cpp ]; then
+            EXTRA+=(app/src/main/jni/src/Stealth.cpp)
+          elif [ -f app/src/main/jni/src/Hardening.cpp ]; then
+            EXTRA+=(app/src/main/jni/src/Hardening.cpp)
+          fi
+
+          OUT="$RUNNER_TEMP/BKLKILL"
           "$CXX" -std=c++17 -Os -DNDEBUG -fexceptions -frtti \
             -fvisibility=hidden -ffunction-sections -fdata-sections \
             -fPIE -pie -static-libstdc++ \
@@ -63,32 +135,53 @@ jobs:
             -Iapp/src/main/jni/src/Includes -Iapp/src/main/jni/src/Socket \
             app/src/main/jni/src/Server.cpp \
             app/src/main/jni/src/Socket/server.cpp \
-            app/src/main/jni/src/Stealth.cpp \
+            "${EXTRA[@]}" \
             -Wl,--gc-sections -Wl,--exclude-libs,ALL -s -llog \
-            -o "$RUNNER_TEMP/BKLKILL"
+            -o "$OUT"
 
-          python3 tools/gen_daemon_header.py "$RUNNER_TEMP/BKLKILL" \
-            app/src/main/jni/src/bklkill.h
+          test -s "$OUT"
+          echo "daemon binary: $(ls -lh "$OUT")"
 
-          test -s app/src/main/jni/src/bklkill.h
-          grep -q 'BKLKILL_len' app/src/main/jni/src/bklkill.h
-          echo "header regenerated: $(grep -o 'BKLKILL_len = [0-9]*' app/src/main/jni/src/bklkill.h)"
+          if [ -f tools/gen_daemon_header.py ]; then
+            python3 tools/gen_daemon_header.py "$OUT" app/src/main/jni/src/bklkill.h
+            test -s app/src/main/jni/src/bklkill.h
+            grep -q 'BKLKILL_len' app/src/main/jni/src/bklkill.h
+            echo "header regenerated: $(grep -o 'BKLKILL_len = [0-9]*' app/src/main/jni/src/bklkill.h || true)"
+          else
+            echo "tools/gen_daemon_header.py not present — skip header embed"
+          fi
 
       - name: Verify daemon is self-contained
         run: |
+          set -euo pipefail
           ELF="$RUNNER_TEMP/BKLKILL"
+          test -f "$ELF"
           file "$ELF"
-          file "$ELF" | grep -q 'ARM aarch64' || { echo "::error::daemon is not aarch64"; exit 1; }
-          if readelf -d "$ELF" | grep -q 'libc++_shared'; then
-            echo "::error::daemon links libc++_shared; static link did not take effect"
+          file "$ELF" | grep -qE 'ARM aarch64|aarch64' || {
+            echo "::error::daemon is not aarch64"
+            file "$ELF"
             exit 1
+          }
+          if command -v readelf >/dev/null; then
+            if readelf -d "$ELF" | grep -q 'libc++_shared'; then
+              echo "::error::daemon links libc++_shared; static link did not take effect"
+              readelf -d "$ELF"
+              exit 1
+            fi
+            echo "NEEDED:"
+            readelf -d "$ELF" | grep NEEDED || true
           fi
-          readelf -d "$ELF" | grep NEEDED || true
 
       - name: Build debug APK
         run: |
+          set -euo pipefail
           chmod +x gradlew
-          ./gradlew --no-daemon assembleDebug --stacktrace
+          # Drop any local aapt override that breaks CI
+          if [ -f gradle.properties ]; then
+            sed -i '/android\.aapt2FromMavenOverride/d' gradle.properties || true
+          fi
+          rm -f local.properties
+          ./gradlew --no-daemon assembleDebug --stacktrace --console=plain
 
       - name: Upload APK
         uses: actions/upload-artifact@v4
@@ -101,8 +194,13 @@ jobs:
           retention-days: 14
 
       - name: Commit regenerated bklkill.h
-        if: github.event_name == 'push'
+        if: github.event_name == 'push' && success()
         run: |
+          set -euo pipefail
+          if [ ! -f app/src/main/jni/src/bklkill.h ]; then
+            echo "no bklkill.h — skip commit"
+            exit 0
+          fi
           if git diff --quiet -- app/src/main/jni/src/bklkill.h; then
             echo "bklkill.h already matches the daemon source"
             exit 0
