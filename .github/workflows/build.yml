@@ -1,0 +1,125 @@
+name: Build APK
+
+on:
+  push:
+    branches: [ main, master ]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: assembleDebug
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Cache NDK 24.0.8215888
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.ANDROID_SDK_ROOT }}/ndk/24.0.8215888
+          key: ndk-24.0.8215888-${{ runner.os }}
+
+      - name: Install SDK / NDK packages
+        run: |
+          yes | sdkmanager --licenses > /dev/null || true
+          sdkmanager --install \
+            "platform-tools" \
+            "platforms;android-34" \
+            "build-tools;34.0.0" \
+            "ndk;24.0.8215888"
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Rebuild daemon from source
+        run: |
+          NDK="$ANDROID_SDK_ROOT/ndk/24.0.8215888"
+          CXX="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android21-clang++"
+          test -x "$CXX" || { echo "::error::NDK clang not found: $CXX"; exit 1; }
+
+          "$CXX" -std=c++17 -Os -DNDEBUG -fexceptions -frtti \
+            -fvisibility=hidden -ffunction-sections -fdata-sections \
+            -fPIE -pie -static-libstdc++ \
+            -Iapp/src/main/jni -Iapp/src/main/jni/src \
+            -Iapp/src/main/jni/src/Includes -Iapp/src/main/jni/src/Socket \
+            app/src/main/jni/src/Server.cpp \
+            app/src/main/jni/src/Socket/server.cpp \
+            app/src/main/jni/src/Stealth.cpp \
+            -Wl,--gc-sections -Wl,--exclude-libs,ALL -s -llog \
+            -o "$RUNNER_TEMP/BKLKILL"
+
+          python3 tools/gen_daemon_header.py "$RUNNER_TEMP/BKLKILL" \
+            app/src/main/jni/src/bklkill.h
+
+          test -s app/src/main/jni/src/bklkill.h
+          grep -q 'BKLKILL_len' app/src/main/jni/src/bklkill.h
+          echo "header regenerated: $(grep -o 'BKLKILL_len = [0-9]*' app/src/main/jni/src/bklkill.h)"
+
+      - name: Verify daemon is self-contained
+        run: |
+          ELF="$RUNNER_TEMP/BKLKILL"
+          file "$ELF"
+          file "$ELF" | grep -q 'ARM aarch64' || { echo "::error::daemon is not aarch64"; exit 1; }
+          if readelf -d "$ELF" | grep -q 'libc++_shared'; then
+            echo "::error::daemon links libc++_shared; static link did not take effect"
+            exit 1
+          fi
+          readelf -d "$ELF" | grep NEEDED || true
+
+      - name: Build debug APK
+        run: |
+          chmod +x gradlew
+          ./gradlew --no-daemon assembleDebug --stacktrace
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: BKL-SENSI-debug
+          path: |
+            app/build/outputs/apk/debug/*.apk
+            ${{ runner.temp }}/BKLKILL
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Commit regenerated bklkill.h
+        if: github.event_name == 'push'
+        run: |
+          if git diff --quiet -- app/src/main/jni/src/bklkill.h; then
+            echo "bklkill.h already matches the daemon source"
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add app/src/main/jni/src/bklkill.h
+          git commit -m "ci: regenerate bklkill.h from daemon sources"
+          git push
+
+      - name: Upload build reports
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-reports
+          path: |
+            app/build/reports/**
+            app/build/outputs/logs/**
+          if-no-files-found: ignore
+          retention-days: 7
